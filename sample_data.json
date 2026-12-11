@@ -1,0 +1,62 @@
+{
+  "jobs": [
+    {
+      "job_id": "JOB-101",
+      "supervisor": "Rajesh (Line 1)",
+      "expected_qty": 120,
+      "deadline_offset_minutes": 120
+    },
+    {
+      "job_id": "JOB-102",
+      "supervisor": "Suresh (Line 2)",
+      "expected_qty": 80,
+      "deadline_offset_minutes": 120
+    },
+    {
+      "job_id": "JOB-103",
+      "supervisor": "Amit (Line 3)",
+      "expected_qty": 150,
+      "deadline_offset_minutes": -30
+    },
+    {
+      "job_id": "JOB-104",
+      "supervisor": "Vikas (Line 4)",
+      "expected_qty": 90,
+      "deadline_offset_minutes": 120
+    }
+  ],
+  "initial_tracker_records": [
+    {
+      "job_id": "JOB-101",
+      "saved_qty": 120
+    }
+  ],
+  "mock_teams_inbox": [
+    {
+      "msg_id": "MSG-001",
+      "sender": "Rajesh (Line 1)",
+      "text": "JOB-101 production is done!"
+    },
+    {
+      "msg_id": "MSG-002",
+      "sender": "Suresh (Line 2)",
+      "text": "Completed JOB-102"
+    },
+    {
+      "msg_id": "MSG-002",
+      "sender": "Suresh (Line 2)",
+      "text": "Completed JOB-102"
+    },
+    {
+      "msg_id": "MSG-003",
+      "sender": "Suresh (Line 2)",
+      "text": "JOB-102 is done, please close it"
+    },
+    {
+      "msg_id": "MSG-004",
+      "sender": "Vikas (Line 4)",
+      "text": "Finished JOB-104 or maybe JOB-105"
+    }
+  ]
+}
+
