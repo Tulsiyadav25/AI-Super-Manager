@@ -23,12 +23,24 @@
       "supervisor": "Vikas (Line 4)",
       "expected_qty": 90,
       "deadline_offset_minutes": 120
+    },
+    {
+      "job_id": "JOB-105",
+      "supervisor": "Vikas (Line 4)",
+      "expected_qty": 90,
+      "deadline_offset_minutes": 120
     }
   ],
   "initial_tracker_records": [
     {
       "job_id": "JOB-101",
-      "saved_qty": 120
+      "saved_qty": 120,
+      "record_age_minutes": 0
+    },
+    {
+      "job_id": "JOB-102",
+      "saved_qty": 80,
+      "record_age_minutes": 1440
     }
   ],
   "mock_teams_inbox": [

@@ -8,7 +8,7 @@ from urllib import request
 
 
 class SuperManagerDB:
-    """SQLite persistence layer for jobs, tracker records, follow-ups, and tickets."""
+    """SQLite persistence layer for jobs, tracker records, review queue, follow-ups, and tickets."""
 
     def __init__(self, db_path: str = "super_manager.db"):
         self.conn = sqlite3.connect(db_path)
@@ -22,6 +22,7 @@ class SuperManagerDB:
                 supervisor TEXT NOT NULL,
                 expected_qty INTEGER NOT NULL,
                 status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
                 deadline_at TEXT NOT NULL,
                 followup_sent INTEGER DEFAULT 0,
                 ticket_created INTEGER DEFAULT 0,
@@ -29,9 +30,20 @@ class SuperManagerDB:
             );
 
             CREATE TABLE IF NOT EXISTS production_tracker (
-                job_id TEXT PRIMARY KEY,
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id TEXT NOT NULL,
                 saved_qty INTEGER NOT NULL,
                 saved_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS review_queue (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                msg_id TEXT NOT NULL,
+                sender TEXT NOT NULL,
+                candidate_job_ids TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                raw_text TEXT NOT NULL,
+                flagged_at TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS processed_messages (
@@ -65,18 +77,22 @@ class SuperManagerDB:
             data = json.load(f)
 
         now = datetime.now()
+        now_iso = now.isoformat(timespec="microseconds")
+
         for job in data.get("jobs", []):
-            deadline = (now + timedelta(minutes=job["deadline_offset_minutes"])).strftime("%Y-%m-%d %H:%M:%S")
+            deadline = (now + timedelta(minutes=job["deadline_offset_minutes"])).isoformat(timespec="microseconds")
             self.conn.execute("""
-                INSERT OR IGNORE INTO jobs (job_id, supervisor, expected_qty, status, deadline_at)
-                VALUES (?, ?, ?, 'Open', ?)
-            """, (job["job_id"], job["supervisor"], job["expected_qty"], deadline))
+                INSERT OR IGNORE INTO jobs (job_id, supervisor, expected_qty, status, created_at, deadline_at)
+                VALUES (?, ?, ?, 'Open', ?, ?)
+            """, (job["job_id"], job["supervisor"], job["expected_qty"], now_iso, deadline))
 
         for rec in data.get("initial_tracker_records", []):
+            age_mins = rec.get("record_age_minutes", 0)
+            saved_ts = (now - timedelta(minutes=age_mins)).isoformat(timespec="microseconds")
             self.conn.execute("""
-                INSERT OR IGNORE INTO production_tracker (job_id, saved_qty, saved_at)
+                INSERT INTO production_tracker (job_id, saved_qty, saved_at)
                 VALUES (?, ?, ?)
-            """, (rec["job_id"], rec["saved_qty"], now.strftime("%Y-%m-%d %H:%M:%S")))
+            """, (rec["job_id"], rec["saved_qty"], saved_ts))
 
         self.conn.commit()
         return data.get("mock_teams_inbox", [])
@@ -89,7 +105,6 @@ def interpret_message_with_ai(text: str) -> dict:
     """
     Uses AI (Google Gemini 2.5 Flash REST API if GEMINI_API_KEY is set;
     otherwise falls back to a deterministic NLP parser) to extract intent and job IDs.
-    Code still enforces all deadlines, deduplication, and tracker verification.
     """
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if api_key:
@@ -118,7 +133,7 @@ def interpret_message_with_ai(text: str) -> dict:
     found_ids = re.findall(r"JOB-\d+", text.upper())
     unique_ids = list(dict.fromkeys(found_ids))
     is_done = bool(re.search(r"\b(done|completed|finished|saved|ready|closed)\b", text.lower()))
-    has_uncertainty = bool(re.search(r"\b(or|maybe|either|not sure|guess|probably|\?)\b", text.lower()))
+    has_uncertainty = bool(re.search(r"\b(or|maybe|either|not sure|guess|probably|both|\?)\b", text.lower()))
     is_ambiguous = (len(unique_ids) != 1) or has_uncertainty
 
     return {
@@ -131,30 +146,87 @@ def interpret_message_with_ai(text: str) -> dict:
 class AISuperManager:
     """Deterministic rule engine enforcing verification, deduplication, and escalation."""
 
-    def __init__(self, db: SuperManagerDB, tracker_available: bool = True):
+    def __init__(
+        self,
+        db: SuperManagerDB,
+        tracker_available: bool = True,
+        duplicate_protection: bool = True,
+        after_followup_hook=None,
+    ):
         self.db = db
         self.tracker_available = tracker_available
+        self.duplicate_protection = duplicate_protection
+        self.after_followup_hook = after_followup_hook
 
     def _log(self, category: str, detail: str):
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         print(f"[{ts}] [{category}] {detail}")
 
+    def _flag_for_review(self, msg_id: str, sender: str, job_ids: list, reason: str, raw_text: str):
+        """Requirement 1: Flags ambiguous updates in review_queue WITHOUT modifying any job."""
+        now_iso = datetime.now().isoformat(timespec="microseconds")
+        self.db.conn.execute(
+            """
+            INSERT INTO review_queue (msg_id, sender, candidate_job_ids, reason, raw_text, flagged_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (msg_id, sender, ",".join(job_ids), reason, raw_text, now_iso),
+        )
+        self.db.conn.commit()
+        self._log("FLAGGED FOR REVIEW", f"{msg_id} ({reason}) -> Jobs untouched: {job_ids}")
+
+    def _has_valid_current_record(self, job: sqlite3.Row) -> bool:
+        """
+        Requirement 2: Keep a job open until there is a CURRENT saved production record
+        (saved_at >= job.created_at) matching both the exact job_id and exact expected_qty.
+        """
+        record = self.db.conn.execute(
+            """
+            SELECT * FROM production_tracker
+            WHERE job_id = ?
+              AND saved_qty = ?
+              AND saved_at >= ?
+            ORDER BY saved_at DESC
+            LIMIT 1
+            """,
+            (job["job_id"], job["expected_qty"], job["created_at"]),
+        ).fetchone()
+        return record is not None
+
+    def _has_already_sent_followup(self, job_id: str) -> bool:
+        """Requirement 3: Checks persisted state & outbox so crash-replays never duplicate follow-ups."""
+        if not self.duplicate_protection:
+            return False
+        job_flag = self.db.conn.execute(
+            "SELECT followup_sent FROM jobs WHERE job_id = ?", (job_id,)
+        ).fetchone()
+        outbox_row = self.db.conn.execute(
+            "SELECT 1 FROM mock_teams_outbox WHERE job_id = ? LIMIT 1", (job_id,)
+        ).fetchone()
+        return bool((job_flag and job_flag["followup_sent"] == 1) or outbox_row)
+
     def _send_mock_followup(self, job_id: str, supervisor: str, message: str):
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        now_iso = datetime.now().isoformat(timespec="microseconds")
         self.db.conn.execute(
             "INSERT INTO mock_teams_outbox (recipient, job_id, message, sent_at) VALUES (?, ?, ?, ?)",
-            (supervisor, job_id, message, now),
+            (supervisor, job_id, message, now_iso),
         )
-        self.db.conn.execute("UPDATE jobs SET followup_sent = 1 WHERE job_id = ?", (job_id,))
         self.db.conn.commit()
         self._log("FOLLOW-UP SENT", f"To {supervisor} ({job_id}): \"{message}\"")
 
+        # Simulated crash point: right after mock messaging saves a follow-up, before recording success
+        if self.after_followup_hook:
+            self.after_followup_hook()
+
+        self.db.conn.execute("UPDATE jobs SET followup_sent = 1 WHERE job_id = ?", (job_id,))
+        self.db.conn.commit()
+
     def _create_mock_ticket(self, job_id: str, supervisor: str, reason: str):
         ticket_id = f"TKT-{job_id}"
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        now_iso = datetime.now().isoformat(timespec="microseconds")
         self.db.conn.execute(
             "INSERT OR IGNORE INTO mock_tickets (ticket_id, job_id, supervisor, reason, created_at) VALUES (?, ?, ?, ?, ?)",
-            (ticket_id, job_id, supervisor, reason, now),
+            (ticket_id, job_id, supervisor, reason, now_iso),
         )
         self.db.conn.execute(
             "UPDATE jobs SET ticket_created = 1, status = 'Escalated' WHERE job_id = ?",
@@ -164,10 +236,10 @@ class AISuperManager:
         self._log("TICKET CREATED", f"{ticket_id} -> {supervisor} | {reason}")
 
     def _mark_message_processed(self, msg_id: str):
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        now_iso = datetime.now().isoformat(timespec="microseconds")
         self.db.conn.execute(
             "INSERT OR IGNORE INTO processed_messages (msg_id, processed_at) VALUES (?, ?)",
-            (msg_id, now),
+            (msg_id, now_iso),
         )
         self.db.conn.commit()
 
@@ -176,45 +248,50 @@ class AISuperManager:
         sender = msg["sender"]
         text = msg["text"]
 
-        # Rule 3: Prevent duplicate processing across retries or restarts
-        seen = self.db.conn.execute(
-            "SELECT 1 FROM processed_messages WHERE msg_id = ?", (msg_id,)
-        ).fetchone()
-        if seen:
-            self._log("DUPLICATE SKIPPED", f"Message {msg_id} already processed; no duplicate action taken.")
-            return
+        if self.duplicate_protection:
+            seen = self.db.conn.execute(
+                "SELECT 1 FROM processed_messages WHERE msg_id = ?", (msg_id,)
+            ).fetchone()
+            if seen:
+                self._log("DUPLICATE SKIPPED", f"Message {msg_id} already processed; no duplicate action taken.")
+                return
 
         parsed = interpret_message_with_ai(text)
         self._log("MESSAGE PARSED", f"{msg_id} ({sender}): \"{text}\" -> {parsed}")
 
-        # Rule 4a: Ambiguous or missing job ID -> leave Pending Review instead of guessing
-        if parsed["ambiguous"] or not parsed["job_ids"]:
-            if parsed["job_ids"]:
-                first_id = parsed["job_ids"][0]
-                self.db.conn.execute(
-                    "UPDATE jobs SET status = 'Pending Review', notes = ? WHERE job_id = ?",
-                    (f"Ambiguous reference in {msg_id}: {text}", first_id),
-                )
-                self.db.conn.commit()
-            self._log("PENDING REVIEW", f"Ambiguous job reference in {msg_id}. Left for manual review without guessing.")
+        # Requirement 1: If an update could refer to two jobs (or is ambiguous), flag for review WITHOUT changing either job
+        if parsed["ambiguous"] or len(parsed["job_ids"]) != 1:
+            self._flag_for_review(
+                msg_id=msg_id,
+                sender=sender,
+                job_ids=parsed["job_ids"],
+                reason="Ambiguous or multi-job reference; neither job modified",
+                raw_text=text,
+            )
             self._mark_message_processed(msg_id)
             return
 
         job_id = parsed["job_ids"][0]
         job = self.db.conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
         if not job:
-            self._log("PENDING REVIEW", f"Unknown job ID {job_id} in {msg_id}. Left for manual review.")
+            self._flag_for_review(
+                msg_id=msg_id,
+                sender=sender,
+                job_ids=[job_id],
+                reason=f"Unknown job ID {job_id}",
+                raw_text=text,
+            )
             self._mark_message_processed(msg_id)
             return
 
-        # Rule 4b: Unavailable tracker -> leave Pending Review instead of guessing
         if not self.tracker_available:
-            self.db.conn.execute(
-                "UPDATE jobs SET status = 'Pending Review', notes = 'Tracker unavailable during check' WHERE job_id = ?",
-                (job_id,),
+            self._flag_for_review(
+                msg_id=msg_id,
+                sender=sender,
+                job_ids=[job_id],
+                reason="Production tracker unavailable during verification",
+                raw_text=text,
             )
-            self.db.conn.commit()
-            self._log("PENDING REVIEW", f"Production tracker unavailable for {job_id}. Left Pending Review.")
             self._mark_message_processed(msg_id)
             return
 
@@ -223,58 +300,48 @@ class AISuperManager:
             self._mark_message_processed(msg_id)
             return
 
-        # Verify completion against production tracker
-        tracker_row = self.db.conn.execute(
-            "SELECT * FROM production_tracker WHERE job_id = ?", (job_id,)
-        ).fetchone()
-
-        if tracker_row and tracker_row["saved_qty"] >= job["expected_qty"]:
-            # Rule 1: Matching saved record closes the job without a reminder
+        # Requirement 2: Close ONLY if a current saved production record exists for the exact job and quantity
+        if self._has_valid_current_record(job):
             self.db.conn.execute(
-                "UPDATE jobs SET status = 'Closed', notes = 'Verified saved in production tracker' WHERE job_id = ?",
+                "UPDATE jobs SET status = 'Closed', notes = 'Verified current record in production tracker' WHERE job_id = ?",
                 (job_id,),
             )
             self.db.conn.commit()
             self._log(
                 "JOB CLOSED",
-                f"{job_id} verified in tracker ({tracker_row['saved_qty']}/{job['expected_qty']} pcs). Closed with 0 reminders."
+                f"{job_id} verified with current tracker record ({job['expected_qty']} pcs). Closed with 0 reminders."
             )
         elif parsed["intent"] == "DONE":
-            # Rule 2 & 3: "Done" without saved record triggers ONE follow-up; job stays Open
-            if job["followup_sent"] == 0:
+            if not self._has_already_sent_followup(job_id):
                 self._send_mock_followup(
                     job_id,
                     job["supervisor"],
-                    f"Hi {job['supervisor']}, you marked {job_id} done, but no saved record ({job['expected_qty']} pcs) appears in the tracker yet. Please save the entry so we can close this job."
+                    f"Hi {job['supervisor']}, you marked {job_id} done, but no current saved record ({job['expected_qty']} pcs) appears in the tracker yet. Please save the entry so we can close this job."
                 )
             else:
                 self._log(
                     "FOLLOW-UP SUPPRESSED",
-                    f"{job_id} still has no saved record, but 1 follow-up was already sent. Job remains Open."
+                    f"{job_id} still has no current saved record, but 1 follow-up already exists. Job remains Open."
                 )
 
         self._mark_message_processed(msg_id)
 
     def check_deadlines(self):
-        """Creates at most ONE mock ticket per overdue job if proof is still missing."""
+        """Creates at most ONE mock ticket per overdue job if current proof is still missing."""
         if not self.tracker_available:
             self._log("DEADLINE CHECK SKIPPED", "Tracker unavailable; cannot verify overdue jobs.")
             return
 
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        now_iso = datetime.now().isoformat(timespec="microseconds")
         overdue_jobs = self.db.conn.execute("""
             SELECT * FROM jobs
-            WHERE status IN ('Open', 'Pending Review')
+            WHERE status = 'Open'
               AND deadline_at < ?
               AND ticket_created = 0
-        """, (now_str,)).fetchall()
+        """, (now_iso,)).fetchall()
 
         for job in overdue_jobs:
-            tracker_row = self.db.conn.execute(
-                "SELECT * FROM production_tracker WHERE job_id = ?", (job["job_id"],)
-            ).fetchone()
-
-            if tracker_row and tracker_row["saved_qty"] >= job["expected_qty"]:
+            if self._has_valid_current_record(job):
                 self.db.conn.execute(
                     "UPDATE jobs SET status = 'Closed', notes = 'Verified during deadline sweep' WHERE job_id = ?",
                     (job["job_id"],),
@@ -284,7 +351,7 @@ class AISuperManager:
                 self._create_mock_ticket(
                     job["job_id"],
                     job["supervisor"],
-                    f"Configurable deadline passed without saved tracker proof for {job['job_id']} ({job['expected_qty']} pcs)."
+                    f"Configurable deadline passed without current saved tracker proof for {job['job_id']} ({job['expected_qty']} pcs)."
                 )
 
 
@@ -299,12 +366,12 @@ def run_demo():
     agent = AISuperManager(db, tracker_available=True)
 
     print("=================================================================")
-    print("CASE 1: Matching saved record closes the job without a reminder")
+    print("CASE 1: Current matching record closes JOB-101 with 0 reminders")
     print("=================================================================")
     agent.process_message(inbox[0])
 
     print("\n=================================================================")
-    print("CASE 2: 'Done' without saved record triggers 1 follow-up; stays Open")
+    print("CASE 2: Old tracker record for JOB-102 is ignored -> stays Open")
     print("=================================================================")
     agent.process_message(inbox[1])
 
@@ -318,37 +385,32 @@ def run_demo():
     restarted_agent.check_deadlines()
 
     print("\n=================================================================")
-    print("CASE 2 FOLLOW-UP RESOLUTION: Tracker updated -> new message closes job")
+    print("CASE 2 RESOLUTION: Current record saved for JOB-102 -> closes job")
     print("=================================================================")
     db.conn.execute(
         "INSERT INTO production_tracker (job_id, saved_qty, saved_at) VALUES (?, ?, ?)",
-        ("JOB-102", 80, datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+        ("JOB-102", 80, datetime.now().isoformat(timespec="microseconds")),
     )
     db.conn.commit()
     restarted_agent.process_message({
         "msg_id": "MSG-005",
         "sender": "Suresh (Line 2)",
-        "text": "Saved JOB-102 in tracker now, done"
+        "text": "Saved current JOB-102 record in tracker now, done"
     })
 
     print("\n=================================================================")
-    print("CASE 4: Ambiguous job number OR unavailable tracker -> Pending Review")
+    print("CASE 4: Ambiguous update (JOB-104 or JOB-105) -> flagged, neither changed")
     print("=================================================================")
     restarted_agent.process_message(inbox[4])
-    offline_agent = AISuperManager(db, tracker_available=False)
-    offline_agent.process_message({
-        "msg_id": "MSG-006",
-        "sender": "Vikas (Line 4)",
-        "text": "JOB-104 is done"
-    })
 
     print("\n=================================================================")
-    print("FINAL DATABASE SUMMARY (Jobs, Follow-ups, Tickets)")
+    print("FINAL DATABASE SUMMARY (Jobs, Review Queue, Outbox, Tickets)")
     print("=================================================================")
     for row in db.conn.execute("SELECT job_id, supervisor, status, followup_sent, ticket_created, notes FROM jobs"):
         print(dict(row))
 
-    print("\nMock Teams Outbox Count:", db.conn.execute("SELECT COUNT(*) FROM mock_teams_outbox").fetchone()[0])
+    print("\nReview Queue Items:", [dict(r) for r in db.conn.execute("SELECT * FROM review_queue")])
+    print("Mock Teams Outbox Count:", db.conn.execute("SELECT COUNT(*) FROM mock_teams_outbox").fetchone()[0])
     print("Mock Tickets Created Count:", db.conn.execute("SELECT COUNT(*) FROM mock_tickets").fetchone()[0])
     db.close()
 
@@ -376,4 +438,3 @@ if __name__ == "__main__":
         run_custom_case(args.msg_id, args.sender, args.message, args.tracker_offline)
     else:
         run_demo()
-
